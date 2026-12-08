@@ -273,6 +273,22 @@ target_compile_options(${SO_NAME}_static PRIVATE
 target_include_directories(${SO_NAME}_static PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/common
+        ${CMAKE_CURRENT_SOURCE_DIR}/external/Dobby/include
+)
+
+# ⚠️⚠️ 必须 link 这些库（即使静态库不解析符号）—— 只为拿到它们的
+#    【传递性 include 路径】。CI 实测：不 link 时 dpt_util.cpp 报
+#    'mz_strm.h' file not found、dpt_hook.cpp 报 'mz_zip.h' file not found，
+#    因为 minizip 的 include 目录是它 CMake target 的 INTERFACE 属性，
+#    只有 link 才传播过来。
+#
+# 静态库本身不解析符号，所以这里不会把 .a/.so 内容拉进来 ——
+# 最终由消费方链接时自己提供 -lz -llog -landroid -ldl -lm。
+target_link_libraries(${SO_NAME}_static PUBLIC
+            MINIZIP::minizip
+            dobby
+            bytehook
+            MbedTLS::mbedcrypto
 )
 
 # ⚠️⚠️ 必须让 SHARED 显式依赖 STATIC（2026-12-08 实测教训）：
