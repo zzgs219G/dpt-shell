@@ -207,6 +207,11 @@ def afterAssembleCopy(Project project, Map archMap, boolean debug) {
             def extraLibs = [
                 new File(abiDir, "external/mbedtls/library/libmbedcrypto.a"),
                 new File(abiDir, "external/minizip-ng/libminizip.a"),
+                // ⚠️ 这两个的路径层级与上面两个不同（CI 实测）：
+                //   libbytehook.a → <ABI>/libbytehook.a         （直接在 ABI 目录）
+                //   libdobby.a    → <ABI>/dobby/libdobby.a      （dobby 子目录）
+                new File(abiDir, "libbytehook.a"),
+                new File(abiDir, "dobby/libdobby.a"),
             ]
             def merged = 0
             extraLibs.each { extra ->
@@ -227,7 +232,18 @@ def afterAssembleCopy(Project project, Map archMap, boolean debug) {
                 }
                 def objs = tmpDir.listFiles().findAll { it.name.endsWith(".o") }
                 if (objs.isEmpty()) { tmpDir.deleteDir(); return }
-                def p2 = [ar, "q", dst.absolutePath] + objs.collect { it.absolutePath }
+                // ⚠️ 必须给 .o 加库名前缀再塞进去：
+                //   静态库的成员名要唯一。mbedcrypto 有 aes.o、dobby 也有
+                //   通用名（platform.o 等），不前缀就会在同一个 .a 里重名，
+                //   ar q 对同名成员是「静默替换」→ 后塞的把先塞的顶掉，
+                //   症状是链接期随机的 undefined symbol，极难归因。
+                def libTag = extra.name.replaceAll(/[^A-Za-z0-9]/, "_")
+                def renamed = []
+                objs.each { o ->
+                    def no = new File(tmpDir, libTag + "__" + o.name)
+                    if (o.renameTo(no)) renamed << no else renamed << o
+                }
+                def p2 = [ar, "q", dst.absolutePath] + renamed.collect { it.absolutePath }
                 def pr2 = p2.execute()
                 pr2.waitFor()
                 if (pr2.exitValue() != 0) {
