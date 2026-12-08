@@ -31,3 +31,43 @@ jobs:
         run: chmod +x gradlew
       - name: Building project
         run: ./gradlew build
+
+      # ── 产物级断言（2026-12-08）───────────────────────────────────
+      # ⚠️ 只验日志不算验证：构建脚本打印「已移除」可能被 warn 吞掉，
+      #    或删除失败但后续步骤照常。必须在【产物】上验。
+      #    （本项目踩过同类：.comment 曾有三个月「日志说做了、实际没做」。）
+      - name: Assert stripped metadata in built SO
+        run: |
+          fail=0
+          for abi in arm64 arm x86_64 x86; do
+            so="executable/shell-files/libs/$abi/libxixin.so"
+            if [ ! -f "$so" ]; then
+              echo "::error::[$abi] 产物缺失: $so"; fail=1; continue
+            fi
+            # .eh_frame/.eh_frame_hdr = 每个函数的精确起止地址表。
+            # 壳不用 C++ 异常 -> 对运行无用，纯属泄露「有几个函数、每个多大」。
+            n=$(readelf -SW "$so" | grep -c eh_frame || true)
+            if [ "$n" -ne 0 ]; then
+              echo "::error::[$abi] .eh_frame 仍存在（$n 处），泄露函数边界"; fail=1
+            else
+              echo "[$abi] OK .eh_frame 已清零"
+            fi
+            # .comment = 完整工具链指纹（clang/LLD 版本 + LLVM commit）
+            n=$(readelf -SW "$so" | grep -c '\.comment' || true)
+            if [ "$n" -ne 0 ]; then
+              echo "::error::[$abi] .comment 仍存在（$n 处），泄露工具链指纹"; fail=1
+            else
+              echo "[$abi] OK .comment 已清零"
+            fi
+            # 导出符号必须还在（删段不能误伤 JNI 入口）
+            for sym in JNI_OnLoad ncg_strkey; do
+              if ! readelf --dyn-syms "$so" | grep -q "$sym"; then
+                echo "::error::[$abi] 导出符号 $sym 丢失（删段误伤？）"; fail=1
+              fi
+            done
+          done
+          if [ "$fail" -ne 0 ]; then
+            echo "::error::产物级断言失败 —— 加固未生效，拒绝视为通过"
+            exit 1
+          fi
+          echo "全部 ABI 产物级断言通过"
