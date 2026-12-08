@@ -1235,10 +1235,15 @@ void veritySignature(JNIEnv *env) {
  *   那不是错误。但若 nc 存在而加载失败，nc 自己的 constructor 不会跑，
  *   攻击者就绕过了它 —— 所以失败要打日志（ELOG，release 也保留）。
  */
-/* dpt_peer_verify.c：启用 DPT_EXPECT_NC 时做存在性+SHA256 校验 */
-extern int dpt_peer_verify_nc(const char *so_path,
-                              const char *native_lib_dir,
-                              const char *expect_name);
+/* dpt_peer_verify.c：启用 DPT_EXPECT_NC 时做存在性+SHA256 校验
+ *
+ * ⚠️⚠️ 必须 extern "C"：本文件是 C++，被调方是 C。
+ *    不加会被 mangling 成 _Z19dpt_peer_verify_ncPKcS0_S0_，
+ *    链接期报 undefined symbol（CI 实测）。
+ *    与壳里 ncg_strkey 的同类教训一致（AGENTS 记过）。 */
+extern "C" int dpt_peer_verify_nc(const char *so_path,
+                                  const char *native_lib_dir,
+                                  const char *expect_name);
 
 static bool load_peer_lib(JNIEnv *env, const char *soname)
 {
