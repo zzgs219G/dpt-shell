@@ -144,58 +144,53 @@ def afterAssembleCopy(Project project, Map archMap, boolean debug) {
     //
     // ⚠️ 找不到 .a 不 fail（老版本/没启用 STATIC 目标时它不存在），
     //    但要打日志 —— 静默缺失会让消费方以为"这个版本的 dpt 支持 .a"。
-    def staticLibCandidates = [
-        project.buildDir.absolutePath + File.separator + "intermediates"
-            + File.separator + "cxx" + File.separator + "RelWithDebInfo",
-        project.buildDir.absolutePath + File.separator + "intermediates"
-            + File.separator + "cxx" + File.separator + "Debug",
-    ]
+    // ── 拷静态库 .a 到 shell-files/libs/<abi>/（2026-12-08）──────────
+    //
+    // 为什么需要：消费方要把 dex2c 的转译产物编进壳 so，而壳若只发
+    // 预编译 .so 就永远定型。发 .a 让它现场链接（同 nox 的分发形态）。
+    //
+    // ⚠️ 定位方式：不假设 AGP 的中间目录层级。
+    //   实测教训：我先按 intermediates/cxx/<BuildType>/<hash>/obj/<abi>/
+    //   去找，结果一个都找不到（最小 CMake 项目验证过：.a 落在
+    //   CMake 构建目录【根】，不是 obj/<abi>/ 下）。
+    //   改为在整个 cxx 目录下递归搜，用「文件名 + 是否属于该 ABI 目录」
+    //   两个条件筛，路径层级变了也不受影响。
+    def cxxRoot = new File(project.buildDir, "intermediates/cxx")
     def copiedStatic = 0
-    for(e in archMap) {
-        File found = null
-        for (base in staticLibCandidates) {
-            def d = new File(base)
-            if (!d.isDirectory()) continue
-            // cxx/<BuildType>/<hash>/obj/<abi>/libxixin.a
-            d.eachFileRecurse { f ->
-                if (found == null && f.isFile()
-                        && f.name == "lib${soName}.a"
-                        && f.parentFile.name == e.key) {
+    if (cxxRoot.isDirectory()) {
+        for(e in archMap) {
+            File found = null
+            cxxRoot.eachDirRecurse { d ->
+                if (found != null) return
+                def f = new File(d, "lib${soName}.a")
+                if (f.isFile() && d.absolutePath.contains(File.separator + e.key)) {
                     found = f
                 }
             }
-            if (found != null) break
-        }
-        if (found == null) {
-            // 排障：把候选目录下所有 .a 都打出来，定位它到底在哪
-            for (base in staticLibCandidates) {
-                def d = new File(base)
-                if (!d.isDirectory()) { println("[shell][dbg] 无此目录: " + base); continue }
-                println("[shell][dbg] 扫描 " + base)
-                def any = false
-                d.eachFileRecurse { f ->
-                    if (f.isFile() && f.name.endsWith(".a")) {
-                        println("[shell][dbg]   发现 " + f.absolutePath + " (" + f.length() + " B)")
-                        any = true
-                    }
-                }
-                if (!any) println("[shell][dbg]   （无 .a）")
+            if (found != null) {
+                def dst = new File(targetSoLibsDir, e.value + File.separator + "lib${soName}.a")
+                dst.parentFile.mkdirs()
+                java.nio.file.Files.copy(found.toPath(), dst.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                copiedStatic++
+                println("[shell] static lib copied: ${e.value}/lib${soName}.a (${found.length()} B)")
+            } else {
+                logger.warn("[shell] 未找到 ${e.key} 的 lib${soName}.a —— 消费方无法现场编译壳 so")
             }
         }
-        if (found != null) {
-            def dst = new File(targetSoLibsDir, e.value + File.separator + "lib${soName}.a")
-            dst.parentFile.mkdirs()
-            java.nio.file.Files.copy(found.toPath(), dst.toPath(),
-                    java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-            copiedStatic++
-            println("[shell] static lib copied: ${e.value}/lib${soName}.a (${found.length()} B)")
+        if (copiedStatic > 0) {
+            println("[shell] 静态库形态已就绪：${copiedStatic}/${archMap.size()} ABI")
         } else {
-            logger.warn("[shell] 未找到 ${e.key} 的 lib${soName}.a —— "
-                    + "消费方将无法现场编译壳 so（本版本不支持 .a 形态？）")
+            // 排障：列出 cxx 下所有 .a，便于确认它到底在哪
+            println("[shell][dbg] cxx 下所有 .a：")
+            cxxRoot.eachDirRecurse { d ->
+                d.listFiles()?.each { f ->
+                    if (f.isFile() && f.name.endsWith(".a")) println("[shell][dbg]   " + f.absolutePath)
+                }
+            }
         }
-    }
-    if (copiedStatic > 0) {
-        println("[shell] 静态库形态已就绪：${copiedStatic}/${archMap.size()} ABI")
+    } else {
+        logger.warn("[shell] 无 intermediates/cxx 目录，跳过静态库拷贝")
     }
 
     // ── 移除 .comment 段（2026-10-27，逆向实测后补）──────────────────
