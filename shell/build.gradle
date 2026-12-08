@@ -166,6 +166,22 @@ def afterAssembleCopy(Project project, Map archMap, boolean debug) {
             }
             if (found != null) break
         }
+        if (found == null) {
+            // 排障：把候选目录下所有 .a 都打出来，定位它到底在哪
+            for (base in staticLibCandidates) {
+                def d = new File(base)
+                if (!d.isDirectory()) { println("[shell][dbg] 无此目录: " + base); continue }
+                println("[shell][dbg] 扫描 " + base)
+                def any = false
+                d.eachFileRecurse { f ->
+                    if (f.isFile() && f.name.endsWith(".a")) {
+                        println("[shell][dbg]   发现 " + f.absolutePath + " (" + f.length() + " B)")
+                        any = true
+                    }
+                }
+                if (!any) println("[shell][dbg]   （无 .a）")
+            }
+        }
         if (found != null) {
             def dst = new File(targetSoLibsDir, e.value + File.separator + "lib${soName}.a")
             dst.parentFile.mkdirs()
