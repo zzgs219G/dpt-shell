@@ -159,9 +159,16 @@ def afterAssembleCopy(Project project, Map archMap, boolean debug) {
         def soFile = new File(targetSoLibsDir, e.value + File.separator + fullSoName)
         if (!soFile.isFile()) continue
         if (objcopy == null) {
-            logger.warn("[shell] 未找到 llvm-objcopy，.comment 段保留（工具链指纹泄露）")
+            logger.warn("[shell] 未找到 llvm-objcopy，.comment/.eh_frame 段保留（工具链指纹与函数边界泄露）")
             continue
         }
+        // 备份：objcopy 是原地改写，一旦 .eh_frame 删除失败文件可能已损坏。
+        // 失败时用备份回滚，绝不产出坏 so（坏 so 的症状是 App 起不来的
+        // SIGILL，且完全不指向构建脚本 —— 见 nox AGENTS §5.4 的同类教训）。
+        def backup = new File(soFile.parentFile, soFile.name + ".prestip")
+        java.nio.file.Files.copy(soFile.toPath(), backup.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+
         def proc = [objcopy, "--remove-section=.comment", soFile.absolutePath].execute()
         proc.waitFor()
         if (proc.exitValue() != 0) {
@@ -169,6 +176,70 @@ def afterAssembleCopy(Project project, Map archMap, boolean debug) {
         } else {
             println("[shell] .comment 已移除: ${soFile.name}")
         }
+
+        // ── 移除 .eh_frame / .eh_frame_hdr（2026-12-08）───────────────
+        // 这两段是 **每个函数的精确起止地址表**（DWARF 展开信息）。
+        // 壳自身不用 C++ 异常，这些表对运行毫无用处，纯属把
+        // 「壳有多少个函数、每个多大」白送给逆向者 —— 与 AGENTS 里
+        // nox 侧 `--strip-meta` 的论证是同一件事：加密了内容 ≠ 隐藏了结构。
+        //
+        // 实测（v1.6.1 arm64 libxixin.so）：
+        //   .eh_frame 17,128 B + .eh_frame_hdr 3,028 B = 20,156 B（7.3%）
+        //   .eh_frame_hdr 含 **377 条 FDE**，覆盖 0xe690..0x37b3c 整个 .text
+        //   删后：本体 -152 B，**压缩后 -6,918 B（-5.3%）**
+        //
+        // ⚠️ 为什么敢删（逐条核实过，不是猜的）：
+        //   ① mbedtls 的 sha256.c 用 setjmp/longjmp 探测 ARMv8 crypto，
+        //      但符号是 libc 外部引用（dynsym: U sigsetjmp@LIBC /
+        //      U siglongjmp@LIBC），不走本 so 的 .eh_frame。
+        //   ② 删前实测 b.so 的重定位表里 **0 条**指向 .eh_frame。
+        //   ③ 删后 3 个 PT_LOAD、31 条 dynamic、27 个 section 全部完好。
+        //   ④ 壳内 try/catch/throw = 0。
+        //
+        // ⚠️ 若将来给壳加 C++ 异常或依赖栈回溯的代码，必须去掉这一步。
+        //
+        // ⚠️ arm (32 位) ABI 实测本来就没有 .eh_frame（0 B），objcopy 删
+        //    不存在的段会返回非 0。所以**先检测存在性**，不存在就跳过；
+        //    这既避免误报失败，也避免把「没有可删的」当成错误。
+        def hasEhFrame = false
+        try {
+            def rd = [objcopy, "--dump-section", ".eh_frame=/dev/null",
+                      soFile.absolutePath].execute()
+            rd.waitFor()
+            hasEhFrame = (rd.exitValue() == 0)
+        } catch (Exception ignored) {
+            hasEhFrame = true      // 探测失败则按存在处理，走正常删除路径
+        }
+        if (!hasEhFrame) {
+            println("[shell] ${soFile.name} 无 .eh_frame（该 ABI 无展开表），跳过")
+        } else {
+            // .eh_frame_hdr 不一定存在（无 .eh_frame 时通常也没有），
+            // objcopy 对 -remove-section 不存在的段会报错，故失败时降级重试。
+            def argsFull = [objcopy,
+                            "--remove-section=.eh_frame",
+                            "--remove-section=.eh_frame_hdr",
+                            soFile.absolutePath]
+            def proc2 = argsFull.execute()
+            proc2.waitFor()
+            if (proc2.exitValue() == 0) {
+                println("[shell] .eh_frame/.eh_frame_hdr 已移除: ${soFile.name}")
+            } else {
+                // 可能只是 .eh_frame_hdr 不存在 → 重试只删 .eh_frame
+                def proc3 = [objcopy, "--remove-section=.eh_frame",
+                             soFile.absolutePath].execute()
+                proc3.waitFor()
+                if (proc3.exitValue() == 0) {
+                    println("[shell] .eh_frame 已移除（无 .eh_frame_hdr）: ${soFile.name}")
+                } else {
+                    logger.warn("[shell] .eh_frame 移除失败（${soFile.name}），已回滚: "
+                            + proc3.err.text.trim())
+                    java.nio.file.Files.copy(backup.toPath(), soFile.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                }
+            }
+        }
+        // 成功路径清理备份（避免把 .prestip 留在产物目录里被打包）
+        if (backup.isFile()) backup.delete()
     }
 
     // Keep encrypt/decrypt key next to the SO artifacts that dpt packages.

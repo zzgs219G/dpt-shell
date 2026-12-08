@@ -137,6 +137,13 @@ for so in "$TMPD"/assets/xixin/*/libxixin.so; do
     n=$(readelf -SW "$so" 2>/dev/null | grep -c '\.comment' || true)
     [[ "$n" -eq 0 ]] && ok "[$abi] .comment 已移除" \
                      || bad "[$abi] .comment 仍存在（泄露 clang/LLD 版本）"
+    # .eh_frame / .eh_frame_hdr 不得保留函数边界（2026-12-08 新增）
+    # 两者是每个函数的精确起止地址表。壳不用 C++ 异常 → 对运行无用，
+    # 纯属把「壳有多少个函数、每个多大」白送给逆向者。
+    # ⚠️ arm(32位) 本来就没有该段，grep -c 返回 0 即为通过，无需特判。
+    n=$(readelf -SW "$so" 2>/dev/null | grep -c 'eh_frame' || true)
+    [[ "$n" -eq 0 ]] && ok "[$abi] .eh_frame 已移除（无函数边界泄露）" \
+                     || bad "[$abi] .eh_frame 仍存在（$n 处，泄露每个函数的起止地址）"
   else
     echo "  ⚠️  [{abi}] 无 readelf，跳过符号检查"
   fi

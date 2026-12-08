@@ -32,3 +32,11 @@ dist/
 *.apk
 *.ipa
 .reasonix/
+
+# 构建中间产物：afterNativeBuildCopy 把 4 个 ABI 的 libxixin.so 拷到这里，
+# 再打进 assets。它是产物不是源码，**绝不入库**。
+#
+# ⚠️ 2026-12-08 补：此前没有这条规则，而 artifact-pipeline 仓库刚因为
+# 同类问题（.tmp/ 未忽略）把 90,724 个文件误提交、不得不 filter-repo
+# 重写历史。这里提前堵住。
+/shell/src/main/assets/xixin/

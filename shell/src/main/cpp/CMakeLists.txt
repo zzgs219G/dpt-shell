@@ -57,6 +57,36 @@ set(MBEDTLS_CONFIG_FILE
     CACHE FILEPATH "dpt minimal mbedtls config" FORCE)
 message("mbedtls config: ${MBEDTLS_CONFIG_FILE} (minimal, 5 modules)")
 
+# ══ 关展开表/unwind ══════════════════════════════════════════════════
+# ⚠️⚠️ 必须放在【所有 add_subdirectory / add_library 之前】（2026-12-08 修）
+#
+# 原来这两行写在文件后段（原 line 162/163），而 mbedtls / bytehook /
+# minizip-ng / Dobby 的 target 在 line 60-82 就创建完了。**CMake 在
+# target 创建时就把 CMAKE_C_FLAGS 固化进该 target 的编译命令行**，
+# 之后再改 CMAKE_C_FLAGS 对它们无效 —— 于是四个第三方静态库全都带着
+# NDK 默认的 `-funwind-tables` 编出 .eh_frame，链接进壳 so 里。
+#
+# 实测后果（v1.6.1 的 arm64 libxixin.so）：
+#   .eh_frame 17,128 B + .eh_frame_hdr 3,028 B = 20,156 B（占 so 7.3%）
+#   .eh_frame_hdr 里 **377 条 FDE**，位置从 0xe690 一直到 0x37b3c ——
+#   覆盖整个 .text，说明确实来自第三方库而不只是主工程。
+#   377 条 FDE 等于把「壳有多少个函数、每个多大」原样公布给逆向者，
+#   而壳本身不用 C++ 异常（全仓库 try/catch/throw = 0），这些表纯属白送。
+#
+# 为什么这些 flag 安全（v1.5.3 已论证，此处沿用）：
+#   · mbedtls 的 sha256.c 用 setjmp/longjmp 探测 ARMv8 crypto ——
+#     但那两个符号来自 **libc 外部引用**（实测 dynsym: U sigsetjmp@LIBC /
+#     U siglongjmp@LIBC），不依赖本 so 的 .eh_frame。
+#   · Dobby 无 C++ 异常，bytehook/minizip-ng 是纯 C。
+#   · 壳内 try/catch/throw = 0（脚本统计过）。
+#   ⚠️ 若将来给壳或第三方加 C++ 异常，必须移除这些 flag，否则 catch 不生效。
+#
+# 只对 Release 生效（Debug 保留展开表，便于崩溃回溯定位）。
+if(NOT ${CMAKE_BUILD_TYPE} STREQUAL "Debug")
+    set(CMAKE_C_FLAGS   "${CMAKE_C_FLAGS}   -fno-asynchronous-unwind-tables -fno-unwind-tables")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-asynchronous-unwind-tables -fno-unwind-tables")
+endif()
+
 add_subdirectory(external/mbedtls)
 include_directories(external/mbedtls/include)
 
@@ -159,9 +189,15 @@ else()
     # · 若将来给壳加 try/catch，必须同时去掉这两个 flag，否则 catch 不生效。
     # · 需要真机验证：patchClass 是类加载热路径，任何异常行为变化都会导致
     #   App 起不来（CI 只能验编译，验不了运行期）。
+    #
+    # ⚠️ 2026-12-08：unwind 两项**已上移到文件前段**（所有 add_subdirectory
+    #    之前）—— 写在这里对 mbedtls/bytehook/minizip-ng/Dobby 无效，因为
+    #    CMake 在 target 创建时就固化了 flags。详见前段那段注释与实测数据
+    #    （377 条 FDE / 20,156 B）。这里保留 unwind 两项只为「主 target 的
+    #    target_compile_options 之外再加一道」，真正生效的是前段那处。
     set(CMAKE_C_FLAGS   "${CMAKE_C_FLAGS}   -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables -fno-unwind-tables")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables -fno-unwind-tables")
-    message("exceptions/rtti/unwind tables OFF (-fno-exceptions -fno-rtti -fno-unwind-tables)")
+    message("exceptions/rtti OFF; unwind tables OFF at file top (before 3rd-party targets)")
 endif()
 
 message("so name: ${SO_NAME}")
