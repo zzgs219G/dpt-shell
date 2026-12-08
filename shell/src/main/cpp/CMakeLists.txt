@@ -85,7 +85,13 @@ message("mbedtls config: ${MBEDTLS_CONFIG_FILE} (minimal, 5 modules)")
 #   ⚠️ 若将来给壳或第三方加 C++ 异常，必须移除这些 flag，否则 catch 不生效。
 #
 # 只对 Release 生效（Debug 保留展开表，便于崩溃回溯定位）。
-if(NOT ${CMAKE_BUILD_TYPE} STREQUAL "Debug")
+# ⚠️⚠️ 变量引用必须加引号（2026-12-09 实测，这是体积膨胀的真正根因）：
+#   写成 if(${CMAKE_BUILD_TYPE} STREQUAL "Debug") 时，若该变量为空，
+#   CMake 把它展开成 if(STREQUAL "Debug") —— 参数个数不足，
+#   配置报错或走错分支（把下面设 -Oz 的那段跳过去）。
+#   症状极隐蔽：能编过，但 .text 大 4 倍，只有对比 .o 才看得出来。
+#   实测同一份 dpt.cpp：有 -Oz 时 .text 10,804 B / 254 段；没有时 47,996 B / 866 段。
+if(NOT "${CMAKE_BUILD_TYPE}" STREQUAL "Debug")
     set(CMAKE_C_FLAGS   "${CMAKE_C_FLAGS}   -fno-asynchronous-unwind-tables -fno-unwind-tables")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-asynchronous-unwind-tables -fno-unwind-tables")
 endif()
@@ -143,7 +149,7 @@ endif()
 
 add_definitions(-DDECRYPT_BITCODE)
 
-if(${CMAKE_BUILD_TYPE} STREQUAL "Debug")
+if("${CMAKE_BUILD_TYPE}" STREQUAL "Debug")
     add_definitions(-DDEBUG)
     message(WARNING "!!!WARNNING:opened log!!!")
 else()

@@ -157,10 +157,24 @@ def afterAssembleCopy(Project project, Map archMap, boolean debug) {
     def cxxRoot = new File(project.projectDir, ".cxx")
     def copiedStatic = 0
     for(e in archMap) {
-        // glob: intermediates/cxx/<任意BuildType>/<任意hash>/<ABI>/libxixin.a
+        // glob: intermediates/cxx/<BuildType>/<任意hash>/<ABI>/libxixin.a
         File found = null
         if (cxxRoot.isDirectory()) {
-            cxxRoot.eachDir { bt ->
+            // ⚠️⚠️ 必须【先按 BuildType 过滤，排除 Debug】（2026-12-09 实测）：
+            //   原来直接 cxxRoot.eachDir { bt -> ... } 遍历所有 BuildType，
+            //   取第一个命中的。而 `./gradlew build` 会同时产出
+            //   .cxx/Debug/... 和 .cxx/RelWithDebInfo/...，
+            //   Debug 那套【没有 -Oz】（CMakeLists 的 if(Debug) 分支不设），
+            //   .o 体积是 RelWithDebInfo 的 3.5 倍：
+            //     实测 dpt.cpp.o  .text  Debug 47,996 B（866 段）
+            //                          Rel   10,804 B（254 段）
+            //   一旦 Debug 的先被遍历到，发出去的 .a 全是没优化的 .o，
+            //   消费方链出来的壳 so 就大一倍多（实测 287,904 → 650,776 B）。
+            //   症状极隐蔽：编译全绿、功能正常，只有量 .o 才看得出来。
+            def btDirs = cxxRoot.listFiles()
+                    .findAll { it.isDirectory() && it.name != "Debug" && it.name != "tools" }
+                    .sort { a, b -> a.name <=> b.name }
+            btDirs.each { bt ->
                 bt.eachDir { h ->
                     def f = new File(h, "${e.key}/lib${soName}.a")
                     if (found == null && f.isFile()) {
