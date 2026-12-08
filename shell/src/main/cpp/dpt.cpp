@@ -1235,6 +1235,11 @@ void veritySignature(JNIEnv *env) {
  *   那不是错误。但若 nc 存在而加载失败，nc 自己的 constructor 不会跑，
  *   攻击者就绕过了它 —— 所以失败要打日志（ELOG，release 也保留）。
  */
+/* dpt_peer_verify.c：启用 DPT_EXPECT_NC 时做存在性+SHA256 校验 */
+extern int dpt_peer_verify_nc(const char *so_path,
+                              const char *native_lib_dir,
+                              const char *expect_name);
+
 static bool load_peer_lib(JNIEnv *env, const char *soname)
 {
     if (env == nullptr || soname == nullptr) return false;
@@ -1294,24 +1299,67 @@ DPT_ENCRYPT JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *) {
     }
 
     /* ⚠️ 必须在 registerNativeMethods 之后：先让壳自身可用，再拉配套 so。 */
-    /* ── 只在本包确实带 nc 时才尝试加载（2026-12-08）─────────────────
+    /* ── 配套 so（libnc.so）的加载与强制校验（2026-12-08）────────────
      *
-     * 单独使用 dpt（不勾 nc 相关模块）时，APK 里根本没有 libnc.so。
-     * 无条件 loadLibrary("nc") 会抛 UnsatisfiedLinkError，虽然被我们
-     * 清掉了、不影响运行，但会产生两处噪音：
-     *   · logcat 里一条 dlopen failed 的异常栈（用户以为包坏了）
-     *   · ELOG "peer lib(nc) not loaded"（用户没勾模块却被提示防御失效）
+     * 分两种情况：
      *
-     * 判据复用现成标志：stub_seed != 0 表示"勾了 packer + 字符串联动"，
-     * 而那个组合必然产出 libnc.so。
-     * （get_stub_seed_export 的注释：返回 0 = 未启用联动）
+     * A) 消费方在编壳时传了 -DDPT_EXPECT_NC=1（dpt_peer_verify.c）：
+     *    说明本包【必须】带 nc。此时：
+     *      ① 先校验 libnc.so 存在且 SHA256 与编译期常量一致
+     *      ② 不符 → fail-closed（_exit，不给 hook 机会）
+     *      ③ 通过 → 加载
+     *    → 攻击者「删掉 so 就绕过」这条路被堵死。
+     *
+     * B) 未传（单独用 dpt 的用户）：
+     *    用现成标志 stub_seed != 0 做软判据 —— 只在勾了联动时才尝试加载，
+     *    避免无条件 loadLibrary 产生的 logcat 噪音（dlopen failed 栈）。
+     *
+     * ⚠️ 为什么 A 用 _exit 而不是 abort()：
+     *    abort 可被 hook（改 PLT / patch 指令）后继续执行；
+     *    _exit 走 exit_group 系统调用，配合 sig_check.c 的内联 svc 思路，
+     *    攻击者需要 hook 系统调用才能拦住 —— 成本高得多。
+     *    这里仍用 libc 的 _exit 而非裸 svc：本文件在 .text（非 DPT_ENCRYPT），
+     *    引入裸 svc 会重复 nox 已有的实现，收益不成比例。
      */
-    if (g_shell_config.stub_seed != 0) {
-        if (!load_peer_lib(env, "nc")) {
-            ELOG("peer lib(nc) not loaded — its constructor defence will NOT run");
+    {
+        /* 自身路径：dladdr 拿（与 read_shell_config 同一手法） */
+        char self_so[256] = {0};
+        Dl_info self_info;
+        if (dladdr((const void *) load_peer_lib, &self_info)
+                && self_info.dli_fname != nullptr) {
+            size_t sn = strlen(self_info.dli_fname);
+            if (sn > 0 && sn < sizeof(self_so)) {
+                memcpy(self_so, self_info.dli_fname, sn + 1);
+            }
         }
-    } else {
-        DLOGI("stub_seed=0 → 本包未启用 nc 联动，跳过 loadLibrary(nc)");
+
+        /* nativeLibraryDir：从自身路径回溯 —— 壳通常解压在
+         * dataDir/dpt-libs/<abi>/，而系统把 APK 的 lib/<abi>/ 解压到
+         * dataDir/lib/<abi>/。两者不同目录，所以这里不能靠回溯，
+         * 改由 peer_verify 在 native_lib_dir=NULL 时回落到
+         * 「so 同目录」与「APK 内条目」两条路。
+         *
+         * 注：把 nativeLibraryDir 从 Java 传进来是更稳的做法，
+         * 但那要改 JniBridge 的接口（新增一个 setter），
+         * 属于下一步；当前先让 NULL 回落生效。 */
+        int vr = dpt_peer_verify_nc(self_so[0] ? self_so : NULL, NULL, "libnc.so");
+        /* 未启用 DPT_EXPECT_NC 时空实现恒返回 0 —— 此时靠 stub_seed 判断 */
+        if (vr != 0) {
+            /* 启用且校验失败：本包必须有 nc 却没有 / 不匹配 → 拒绝运行 */
+            ELOG("peer lib(nc) verify FAILED (rc=%d) — fail-closed", vr);
+            _exit(1);
+        }
+
+        if (g_shell_config.stub_seed != 0 || vr == 0) {
+            /* vr==0 且未启用：按 stub_seed 决定是否加载（见上 B） */
+            if (g_shell_config.stub_seed != 0) {
+                if (!load_peer_lib(env, "nc")) {
+                    ELOG("peer lib(nc) not loaded — its constructor defence will NOT run");
+                }
+            } else {
+                DLOGI("stub_seed=0 → 本包未启用 nc 联动，跳过 loadLibrary(nc)");
+            }
+        }
     }
 
     DLOGI("called!");

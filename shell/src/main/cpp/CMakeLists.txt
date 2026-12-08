@@ -33,6 +33,9 @@ set(DPT_NATIVE_SOURCE
         reflect/android_app_ContextImpl.cpp
         dpt_keyladder.c
         dpt_cert.c
+        # 配套 so（libnc.so）的存在性+SHA256 校验（2026-12-08）。
+        # 未定义 DPT_EXPECT_NC 时整段被 #if 编掉，零开销。
+        dpt_peer_verify.c
         )
 
 set(MZ_LZMA OFF CACHE BOOL "" FORCE)
