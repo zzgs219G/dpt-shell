@@ -102,6 +102,23 @@ target_include_directories(bytehook PUBLIC
         external/bhook/bytehook/src/main/cpp/third_party/lss)
 target_link_libraries(bytehook log)
 
+# ⚠️⚠️ r29(NDK 29.0) 下 bh_util.c 编不过（2026-12-09 实测）：
+#   bh_util.c:46: error: use of undeclared identifier 'PAGE_MASK'
+#   bh_util.c:50: error: use of undeclared identifier 'PAGE_SIZE'
+#   根因：bh_util.c 靠 <sys/user.h> 间接带出 PAGE_SIZE/PAGE_MASK，
+#   而 r29 的 bionic header 不再传递这两个（它们本来是内核 asm/page.h 的）。
+#
+# 修法选择：不改 submodule（bytehook 是外部仓库，改了下次 sync 就丢），
+#   在这里给 target 补定义。值取 ARM64 的 4 KiB 页：
+#     PAGE_SIZE  4096
+#     PAGE_MASK  ~(PAGE_SIZE-1) = 0xfffffffffffff000
+#   ⚠️ 这是【编译期常量】，如果将来上 16 KiB 页设备，bytehook 的
+#   page_start 计算会错。本项目当前只跑 4 KiB 页的 Android（且 dpt 壳
+#   的 segment 读取不依赖它，只有 bytehook 的 hook 校验用），可接受。
+target_compile_definitions(bytehook PRIVATE
+        PAGE_SIZE=4096UL
+        PAGE_MASK=0xfffffffffffff000UL)
+
 add_subdirectory(external/minizip-ng)
 
 if(NOT TARGET dobby)

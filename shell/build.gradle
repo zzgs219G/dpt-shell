@@ -10,6 +10,9 @@ plugins {
 android {
     namespace 'com.luoye.dpt'
     compileSdk rootProject.ext.compileSdkVersion
+    // ⚠️ 必须显式固定（见根 build.gradle 的说明）：不设时 AGP 落 r27/clang18，
+    //    与消费方链接用的 r29/clang21 混链 = 未定义行为，且体积大 2.5 倍。
+    ndkVersion rootProject.ext.ndkVersion
 
     buildFeatures {
         buildConfig = true

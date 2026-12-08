@@ -62,7 +62,7 @@ ext {
 
     // App version
     appVersionCode = 1
-    appVersionName = "1.6.7"
+    appVersionName = "1.6.8"
 
     // Java compatibility
     shellJavaVersion = JavaVersion.VERSION_1_8
@@ -70,6 +70,19 @@ ext {
 
     // CMake
     cmakeVersion = "3.31.1"
+
+    // NDK —— 必须显式固定，不能依赖 AGP 的默认值（2026-12-09 实测）：
+    //
+    // 不写这一行时 AGP 落到 r27（clang 18），而消费方 artifact-pipeline
+    // 的 workflow 明确用 r29（clang 21）来链接 .a。两个后果：
+    //   ① 混链：clang-18 编的 .o 与 clang-21 链接器混用，属未定义行为
+    //      （本仓库 CMakeLists.txt §静态库约束 ② 自己写明了这条禁令）。
+    //   ② 体积：同一份 dpt.cpp，clang 18 生成 .text 53,964 B，
+    //      clang 21 只有 10,804 B（差 5 倍）。整个壳本体 680,296 → 266,856 B。
+    //
+    // ⚠️ r29 下 bytehook 的 bh_util.c 缺 PAGE_MASK/PAGE_SIZE 定义，
+    //    见 CMakeLists.txt 里对 bytehook target 的补充定义。
+    ndkVersion = "29.0.14206865"
 
 }
 
