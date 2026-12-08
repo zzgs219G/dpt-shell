@@ -223,37 +223,62 @@ def afterAssembleCopy(Project project, Map archMap, boolean debug) {
                 def tmpDir = new File(dst.parentFile, "_merge_tmp")
                 tmpDir.deleteDir()
                 tmpDir.mkdirs()
-                def p1 = [ar, "x", extra.absolutePath].execute(null, tmpDir)
-                p1.waitFor()
-                if (p1.exitValue() != 0) {
-                    logger.warn("[shell] ar x 失败: ${extra.name}")
-                    tmpDir.deleteDir()
-                    return
-                }
-                def objs = tmpDir.listFiles().findAll { it.name.endsWith(".o") }
 
-                // ⚠️⚠️ bytehook 的 bh_jni.c.o 自带一个 `JNIEXPORT jint JNI_OnLoad`，
-                //   与壳（dpt.cpp）的 JNI_OnLoad **重名** → 链接期 duplicate symbol。
-                //   实测：这正是「合并 bytehook 之后」才出现的错误。
+                // ⚠️⚠️ 不能用 `ar x`（2026-12-09 本地实测踩到）：
+                //   静态库【允许内部重名成员】。Dobby 的 libdobby.a 里
+                //   RoutingImpl.cc.o 出现两次（第 40 / 43 行），内容不同：
+                //     第 1 个：定义 _ZTV28InstructionInstrumentRouting（vtable）
+                //     第 2 个：不定义
+                //   `ar x` 只保留最后一个 → vtable 丢失 → 链接期
+                //   `undefined symbol: vtable for InstructionInstrumentRouting`
+                //   （报错信息完全不指向"成员重名"，极难归因）
                 //
-                //   bh_jni.c 是 bytehook 的 JNI 包装层（给 Java 层用的可选项），
-                //   壳只用它的 C 接口（bytehook_init / bytehook_hook_*），
-                //   不需要这个 JNI 入口 —— 排除它即可。
-                objs = objs.findAll { !it.name.contains("bh_jni") }
+                // 正确做法：先 `ar t` 拿到成员列表和序号，对每个同名成员
+                // 用 `ar xN <序号>` 精确提取，再用唯一前缀追加。
+                def p0 = [ar, "t", extra.absolutePath].execute()
+                p0.waitFor()
+                def memberList = p0.in.text.readLines()*.trim().findAll { it.endsWith(".o") }
+                if (memberList.isEmpty()) { tmpDir.deleteDir(); return }
 
-                if (objs.isEmpty()) { tmpDir.deleteDir(); return }
-                // ⚠️ 必须给 .o 加库名前缀再塞进去：
-                //   静态库的成员名要唯一。mbedcrypto 有 aes.o、dobby 也有
-                //   通用名（platform.o 等），不前缀就会在同一个 .a 里重名，
-                //   ar q 对同名成员是「静默替换」→ 后塞的把先塞的顶掉，
-                //   症状是链接期随机的 undefined symbol，极难归因。
-                def libTag = extra.name.replaceAll(/[^A-Za-z0-9]/, "_")
-                def renamed = []
-                objs.each { o ->
-                    def no = new File(tmpDir, libTag + "__" + o.name)
-                    if (o.renameTo(no)) renamed << no else renamed << o
+                // 统计每个名字出现的累计次数，用于 xN 的序号
+                def seen = [:]
+                def extracted = []
+                memberList.each { m ->
+                    seen[m] = (seen[m] ?: 0) + 1
+                    def idx = seen[m]
+                    def p1 = [ar, "xN", idx.toString(), extra.absolutePath, m]
+                            .execute(null, tmpDir)
+                    p1.waitFor()
+                    if (p1.exitValue() != 0) return
+                    def produced = new File(tmpDir, m)
+                    if (!produced.isFile()) return
+                    // 唯一名：<libtag>__<index>__<orig>
+                    def libTag0 = extra.name.replaceAll(/[^A-Za-z0-9]/, "_")
+                    def uniq = new File(tmpDir, "${libTag0}__${idx}__${m}")
+                    if (produced.renameTo(uniq)) {
+                        extracted << uniq
+                    } else {
+                        extracted << produced
+                    }
                 }
-                def p2 = [ar, "q", dst.absolutePath] + renamed.collect { it.absolutePath }
+                def objs = extracted
+                // bytehook 的 bh_jni.c.o 自带 JNI_OnLoad，与壳冲突 → 排除
+                objs = objs.findAll { !it.name.contains("bh_jni") }
+                if (objs.isEmpty()) { tmpDir.deleteDir(); return }
+                def libTag = extra.name.replaceAll(/[^A-Za-z0-9]/, "_")
+
+                // ⚠️ 先删掉该库【已经合并过】的成员，避免重复定义。
+                //   实测：追加会与上一轮的成员重名 → duplicate symbol
+                //   （AssemblyCodeBuilder::FinalizeFromTurboAssembler 等）。
+                def pt = [ar, "t", dst.absolutePath].execute()
+                pt.waitFor()
+                pt.in.text.readLines()*.trim()
+                        .findAll { it.startsWith(libTag + "__") }
+                        .each { oldName ->
+                            [ar, "d", dst.absolutePath, oldName].execute().waitFor()
+                        }
+
+                def p2 = [ar, "q", dst.absolutePath] + objs.collect { it.absolutePath }
                 def pr2 = p2.execute()
                 pr2.waitFor()
                 if (pr2.exitValue() != 0) {
