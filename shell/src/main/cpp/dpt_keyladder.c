@@ -21,7 +21,8 @@
 
 #include "dpt_keyladder.h"
 
-#include <stdlib.h>
+#include <stdio.h>   /* snprintf */
+#include <stdlib.h>   /* getenv */
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -56,12 +57,171 @@
     __android_log_print(ANDROID_LOG_ERROR, KL_TAG, "[kl] " __VA_ARGS__)
 #endif
 
-/* 编译期随机种子：由构建脚本注入，每个 dpt-shell 版本不同。
- * 默认值是"未注入"的哨兵 —— 生产构建必须由 CMake 传 -DDPT_KL_SEED
- * 覆盖它，否则等于全 App 共享一把锁。 */
+/* 构建期随机种子。
+ *
+ * ══ 2026-12-08：支持【运行期注入】（静态库形态必需）═══════════════
+ *
+ * 原来只有编译期一条路（CMake 传 -DDPT_KL_SEED，烧进 .a/.so）。
+ * 那样壳一旦编成 .a 分发给消费方，seed 就固定在全世界的包里 ——
+ * 等于所有 App 共享一把锁，正是本注释原本警告的情形。
+ *
+ * 现在两条路，优先级：运行期注入 > 编译期常量 > 全 0 哨兵。
+ *
+ * 运行期来源（三选一，取第一个非 0 的）：
+ *   ① 环境变量 DPT_KL_SEED_RUNTIME（16 位 hex）
+ *      ⚠️ 只在【构建/打包工具】里用，不进 APK —— 壳运行期读它没意义
+ *      （App 进程里没有这个 env），所以生产路径走 ②。
+ *   ② 文件 <shell_files>/keyladder-seed.txt
+ *      打包期由 Gradle 写，运行期壳从同一目录读 —— 这是现成机制
+ *      （dpt.jar 与壳 so 本就从同一目录读 build-key）。
+ *   ③ 编译期 DPT_KL_SEED（未注入时为 0）
+ *
+ * ⚠️ 静态库形态下消费方【必须】走 ② 或 ③：一个 .a 被多个 App 链接，
+ *    每个 App 的 seed 必须不同，所以只能在链接后注入，不能在 .a 里定死。
+ *
+ * 安全边界（如实）：② 的 seed 文件不进 APK（Gradle 写完就没），
+ * 所以攻击者拿不到；但 ③ 的编译期常量【会】被 -Oz 常量传播到
+ * .text 立即数 —— 与 DPT_KL_SEED 原先的问题相同，故 ② 优先。
+ */
 #ifndef DPT_KL_SEED
 #define DPT_KL_SEED 0x0000000000000000ULL
 #endif
+
+/* 运行期 seed 缓存：0 = 还没解析过。首次用后不再查。 */
+static uint64_t g_runtime_seed = 0;
+static int g_runtime_seed_resolved = 0;
+
+/* so 路径（供 seed 文件定位用）。由 kl_set_seed_source 在首次派生前设入。 */
+static char g_seed_so_path[256];
+
+static int kl_parse_hex16(const char *s, uint64_t *out);
+
+/* 从 so 同目录的 keyladder-seed.txt 读 seed（生产路径）。
+ *
+ * 为什么放在 so 旁边而不是 assets：
+ *   Gradle 打包时把 keyladder-seed.txt 写在 executable/shell-files/，
+ *   与 dpt.jar 同级；壳 so 也是从那个目录被解包到 dataDir 的。
+ *   运行期 dataDir/shell-files/keyladder-seed.txt 就在 so 的上级目录。
+ *   本函数从 so_path 回溯到 shell-files/ 再拼文件名。
+ *
+ * ⚠️ 拿不到就返回 -1，让上层 fail-closed —— 绝不按 0 继续。
+ */
+static int kl_seed_from_file(const char *so_path, uint64_t *out);
+static int g_seed_from_master_ctx;   /* 仅为让两个 forward declare 相邻，无实际用途 */
+
+/* 取本次构建的 seed。返回 0 表示拿到了非 0 值。
+ *
+ * 优先级：② 文件 > ① 环境变量 > ③ 编译期常量
+ * （文件在 so 同目录，是 .a 形态下每个 App 各自注入的唯一途径）
+ */
+static int kl_get_seed(uint64_t *out)
+{
+    if (!g_runtime_seed_resolved) {
+        g_runtime_seed_resolved = 1;
+        uint64_t v = 0;
+
+        /* ② 文件（生产路径）：由调用方通过 kl_set_seed_source 提供 so 路径 */
+        if (g_seed_so_path[0] != 0
+                && kl_seed_from_file(g_seed_so_path, &v) == 0 && v != 0) {
+            g_runtime_seed = v;
+        }
+
+        /* ① 环境变量（打包工具用；App 进程内通常不存在） */
+        if (g_runtime_seed == 0) {
+            const char *env = getenv("DPT_KL_SEED_RUNTIME");
+            if (env != NULL && kl_parse_hex16(env, &v) == 0 && v != 0) {
+                g_runtime_seed = v;
+            }
+        }
+    }
+    if (g_runtime_seed != 0) {
+        *out = g_runtime_seed;
+        return 0;
+    }
+    /* ③ 编译期常量兜底 */
+    if (DPT_KL_SEED != 0) {
+        *out = (uint64_t) DPT_KL_SEED;
+        return 0;
+    }
+    *out = 0;
+    return -1;
+}
+
+/* 从 so 同目录（或上级 shell-files/）读 keyladder-seed.txt。
+ *
+ * 查找顺序：
+ *   ① <so 所在目录>/keyladder-seed.txt
+ *   ② <so 所在目录>/../keyladder-seed.txt        （dataDir/shell-files/libs/<abi>/ 的场合）
+ *   ③ <so 所在目录>/../shell-files/keyladder-seed.txt
+ *
+ * 为什么三处都试：壳被解包到哪层目录取决于 dpt.jar 的实现，
+ * 写死一个路径会在别的布局下静默失效（拿不到 seed → abort → 闪退，
+ * 且症状不指向 seed）。
+ *
+ * ⚠️ 只读 16 字节，不读整文件（防超长文件）。
+ */
+static int kl_seed_from_file(const char *so_path, uint64_t *out)
+{
+    if (so_path == NULL || out == NULL) return -1;
+
+    char dir[256];
+    size_t n = strlen(so_path);
+    if (n == 0 || n >= sizeof(dir)) return -1;
+    memcpy(dir, so_path, n + 1);
+
+    /* 砍掉最后一段（so 文件名） */
+    char *slash = strrchr(dir, '/');
+    if (slash == NULL) return -1;
+    *slash = '\0';
+
+    const char *suffixes[] = {
+        "/keyladder-seed.txt",
+        "/../keyladder-seed.txt",
+        "/../shell-files/keyladder-seed.txt",
+    };
+
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+        char path[512];
+        int w = snprintf(path, sizeof(path), "%s%s", dir, suffixes[i]);
+        if (w <= 0 || (size_t) w >= sizeof(path)) continue;
+
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) continue;
+
+        char buf[32];
+        ssize_t rd = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (rd <= 0) continue;
+        buf[rd] = '\0';
+
+        uint64_t v = 0;
+        if (kl_parse_hex16(buf, &v) == 0 && v != 0) {
+            *out = v;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+/* 从 16 位 hex 解析（大小写都认）。成功返回 0。 */
+static int kl_parse_hex16(const char *s, uint64_t *out)
+{
+    if (s == NULL || out == NULL) return -1;
+    while (*s == ' ' || *s == '\t') s++;
+    uint64_t v = 0;
+    int n = 0;
+    for (; n < 16; n++) {
+        char c = s[n];
+        int d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else return -1;
+        v = (v << 4) | (uint64_t) d;
+    }
+    *out = v;
+    return 0;
+}
 
 /* ── 派生常量：密文存放 + 运行期异或还原 ─────────────────────────────
  *
@@ -421,10 +581,22 @@ static int kl_text_crc_from_so(const char *so_path, uint32_t *crc_out) {
  * 解出乱码，而日志还显示“derive 成功”）。
  */
 static int kl_compute_master(const char *so_path, uint8_t out[DPT_KL_MASTER_LEN]) {
+    /* 记下 so 路径，供 kl_get_seed 定位 keyladder-seed.txt（只设一次） */
+    if (so_path != NULL && g_seed_so_path[0] == 0) {
+        size_t n = strlen(so_path);
+        if (n > 0 && n < sizeof(g_seed_so_path)) {
+            memcpy(g_seed_so_path, so_path, n + 1);
+        }
+    }
+    uint64_t seed64 = 0;
+    if (kl_get_seed(&seed64) != 0) {
+        return -1;          /* 未注入 seed：绝不能按 0 继续（会解出乱码） */
+    }
     uint8_t seed[8];
     for (int i = 0; i < 8; i++) {
-        seed[i] = (uint8_t) (DPT_KL_SEED >> (i * 8));
+        seed[i] = (uint8_t) (seed64 >> (i * 8));
     }
+    seed64 = 0;
 
     uint32_t text_crc = 0;
     if (kl_text_crc_from_so(so_path, &text_crc) != 0) {
@@ -506,10 +678,16 @@ int dpt_kl_derive_with_master(const uint8_t master[DPT_KL_MASTER_LEN],
 
 
 static void kl_compute_config_master(uint8_t out[DPT_KL_MASTER_LEN]) {
+    uint64_t seed64 = 0;
+    if (kl_get_seed(&seed64) != 0) {
+        memset(out, 0, DPT_KL_MASTER_LEN);
+        return;
+    }
     uint8_t seed[8];
     for (int i = 0; i < 8; i++) {
-        seed[i] = (uint8_t) (DPT_KL_SEED >> (i * 8));
+        seed[i] = (uint8_t) (seed64 >> (i * 8));
     }
+    seed64 = 0;
     mbedtls_sha256_context ctx;
     mbedtls_sha256_init(&ctx);
     mbedtls_sha256_starts(&ctx, 0);

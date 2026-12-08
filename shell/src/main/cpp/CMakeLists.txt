@@ -241,6 +241,40 @@ include_directories(./common)
 
 add_library(${SO_NAME} SHARED ${DPT_NATIVE_SOURCE})
 
+# ══ 静态库形态（2026-12-08）════════════════════════════════════════
+# 为什么同时产出 .a：
+#   消费方（artifact-pipeline）需要把 dex2c 的转译产物编进【壳 so】，
+#   这样「系统必调的生命周期方法」的实现在壳里 → 壳成为运行的必要条件。
+#   而壳若只发预编译 .so，就永远定型、无法内联 per-App 的 cpp。
+#   → 改成发 .a（源码不公开，同 nox 的分发形态），消费方现场链接。
+#
+# ⚠️ 静态库的三条硬约束（缺一就废，见 nox AGENTS §5.2 同类教训）：
+#   ① 消费方链接时必须 -Wl,--whole-archive：本库里 JNI_OnLoad /
+#      ncg_strkey 没有「显式引用者」，按需拉取会整个丢弃 → 壳直接消失。
+#   ② .a 与 NDK/编译器版本绑定：用 clang-XX 编的 .o 不能和 clang-YY 混链。
+#   ③ 导出符号必须保留：JNI_OnLoad(JNI 入口) / JNI_OnUnload /
+#      ncg_strkey(nc 取字符串种子)。它们靠 visibility("default") 保留，
+#      与 -fvisibility=hidden 不冲突。
+add_library(${SO_NAME}_static STATIC ${DPT_NATIVE_SOURCE})
+set_target_properties(${SO_NAME}_static PROPERTIES OUTPUT_NAME ${SO_NAME})
+
+# 静态库要跟 SHARED 完全同一套编译选项，否则同一份源码两种行为。
+target_compile_options(${SO_NAME}_static PRIVATE
+        -Wall
+        -Wextra
+        -Werror
+        $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions -fno-rtti>
+        -fno-asynchronous-unwind-tables
+        -fno-unwind-tables
+)
+target_include_directories(${SO_NAME}_static PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/common
+)
+# 静态库不链接依赖（静态库不解析符号），但需要同样的 include 路径，
+# 由消费方自己提供 -lz -llog -landroid -ldl -lm。
+
+
 find_library(log-lib log)
 find_library(android-lib android)
 
