@@ -231,6 +231,16 @@ def afterAssembleCopy(Project project, Map archMap, boolean debug) {
                     return
                 }
                 def objs = tmpDir.listFiles().findAll { it.name.endsWith(".o") }
+
+                // ⚠️⚠️ bytehook 的 bh_jni.c.o 自带一个 `JNIEXPORT jint JNI_OnLoad`，
+                //   与壳（dpt.cpp）的 JNI_OnLoad **重名** → 链接期 duplicate symbol。
+                //   实测：这正是「合并 bytehook 之后」才出现的错误。
+                //
+                //   bh_jni.c 是 bytehook 的 JNI 包装层（给 Java 层用的可选项），
+                //   壳只用它的 C 接口（bytehook_init / bytehook_hook_*），
+                //   不需要这个 JNI 入口 —— 排除它即可。
+                objs = objs.findAll { !it.name.contains("bh_jni") }
+
                 if (objs.isEmpty()) { tmpDir.deleteDir(); return }
                 // ⚠️ 必须给 .o 加库名前缀再塞进去：
                 //   静态库的成员名要唯一。mbedcrypto 有 aes.o、dobby 也有
