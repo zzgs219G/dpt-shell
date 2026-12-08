@@ -35,6 +35,31 @@ jobs:
     - name: Get latest tag name
       id: get_latest_tag_name
       run: echo ::set-output name=VERSION::${GITHUB_REF/refs\/tags\//}
+    # ── 静态库产物断言（2026-12-08）────────────────────────────────
+    # 消费方要用 .a 现场编译壳 so（内联 dex2c 产物）。若 .a 静默缺失，
+    # 消费方只能在【运行期】才发现拿不到 → 排查成本很高。
+    # 所以在【打包前】就断言它在。
+    #
+    # ⚠️ 失败不 fail-fast：老版本可能没启用 STATIC 目标。但要 loudly warn，
+    #    并在 release note 里可见（GitHub 会把 ::warning:: 标到 job 摘要）。
+    - name: Assert static lib exists
+      run: |
+        miss=0
+        for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+          f="executable/shell-files/libs/$abi/libxixin.a"
+          if [ -f "$f" ]; then
+            echo "[$abi] OK libxixin.a $(stat -c%s "$f") B"
+          else
+            echo "::warning::[$abi] 缺少 libxixin.a —— 消费方无法现场编译壳 so"
+            miss=$((miss+1))
+          fi
+        done
+        if [ "$miss" -gt 0 ]; then
+          echo "::warning::$miss 个 ABI 缺静态库（本版本可能不支持 .a 形态）"
+        else
+          echo "全部 ABI 静态库就绪"
+        fi
+
     - name: Compress files
       run:  zip -r -q dpt-shell-${{ steps.get_latest_tag_name.outputs.VERSION }}.zip executable/
     - name: Collect native debug symbols
