@@ -198,11 +198,15 @@ def afterAssembleCopy(Project project, Map archMap, boolean debug) {
             if (ar == null) {
                 ar = "llvm-ar"
             }
-            // 与 found 同级的第三方 .a
-            def hashDir = found.parentFile.parentFile   // .../<hash>/
+            // ⚠️ 目录层级（CI 实测，别猜）：
+            //   libxixin.a          → <cxx>/<BuildType>/<hash>/<ABI>/libxixin.a
+            //   libmbedcrypto.a     → <cxx>/<BuildType>/<hash>/<ABI>/external/mbedtls/library/
+            //   libminizip.a        → <cxx>/<BuildType>/<hash>/<ABI>/external/minizip-ng/
+            // 所以基准是 libxixin.a 所在目录（= <ABI> 目录），不是它的父目录。
+            def abiDir = found.parentFile
             def extraLibs = [
-                new File(hashDir, "external/mbedtls/library/libmbedcrypto.a"),
-                new File(hashDir, "external/minizip-ng/libminizip.a"),
+                new File(abiDir, "external/mbedtls/library/libmbedcrypto.a"),
+                new File(abiDir, "external/minizip-ng/libminizip.a"),
             ]
             def merged = 0
             extraLibs.each { extra ->
