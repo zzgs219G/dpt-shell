@@ -21,8 +21,17 @@ jobs:
           distribution: 'temurin'
           cache: gradle
 
-      - name: Install ninja
-        run: sudo apt-get update && sudo apt-get install ninja-build
+      # ⚠️ 2026-12-09：删掉 "Install ninja" 步骤。
+      #   原来那句 `sudo apt-get update && apt-get install ninja-build`
+      #   实测要 **3 分 00 秒**（占整个 job 的一半），而 ubuntu-latest
+      #   runner 出厂就带 ninja-build（1.11.x）。装的是同一个东西。
+      #
+      #   校验：若哪天镜像真的不带了，Building project 会立刻报
+      #   "ninja: command not found"，不会静默降级 —— 失败是显式的。
+      - name: Verify ninja (preinstalled on runner)
+        run: |
+          which ninja || { echo "::error::runner 未自带 ninja"; exit 1; }
+          ninja --version
       - name: Setup CMake
         uses: jwlawson/actions-setup-cmake@v1
         with:
@@ -71,3 +80,37 @@ jobs:
             exit 1
           fi
           echo "全部 ABI 产物级断言通过"
+
+      # ── 静态库产物断言（2026-12-09）─────────────────────────────────
+      # ⚠️ 为什么单独一条：这一轮改动的目的就是「让壳能以 .a 形态分发」。
+      #    而 build.gradle 里找不到 .a 时只打 logger.warn（不 fail），
+      #    于是 CI 一路绿灯、实际没有产物 —— 正是 AGENTS 反复警告的
+      #    「日志有输出 ≠ 防护生效」那一类静默失效。
+      #    这条断言把它变成硬失败。
+      - name: Diagnose .a location (always prints)
+        run: |
+          echo "=== 全部 .a 文件 ==="
+          find shell/build shell/.cxx -name "*.a" 2>/dev/null | head -40
+          echo "=== executable/shell-files/libs 下 ==="
+          ls -la executable/shell-files/libs/*/ 2>/dev/null | head -30
+
+      - name: Assert static lib .a exists
+        run: |
+          miss=0
+          for abi in arm64 arm armeabi-v7a x86_64 x86; do
+            for d in "executable/shell-files/libs/$abi"; do
+              [ -d "$d" ] || continue
+              f="$d/libxixin.a"
+              if [ -f "$f" ]; then
+                echo "[$abi] OK libxixin.a $(stat -c%s "$f") B"
+              else
+                echo "::error::[$abi] 缺少 libxixin.a —— 本轮改动的目标没达成"
+                miss=$((miss+1))
+              fi
+            done
+          done
+          if [ "$miss" -gt 0 ]; then
+            echo "::error::静态库未产出，.a 分发形态不可用"
+            exit 1
+          fi
+          echo "静态库产物齐全"
