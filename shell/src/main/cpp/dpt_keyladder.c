@@ -107,7 +107,6 @@ static int kl_parse_hex16(const char *s, uint64_t *out);
  * ⚠️ 拿不到就返回 -1，让上层 fail-closed —— 绝不按 0 继续。
  */
 static int kl_seed_from_file(const char *so_path, uint64_t *out);
-static int g_seed_from_master_ctx;   /* 仅为让两个 forward declare 相邻，无实际用途 */
 
 /* 取本次构建的 seed。返回 0 表示拿到了非 0 值。
  *
