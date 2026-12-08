@@ -1215,6 +1215,67 @@ void veritySignature(JNIEnv *env) {
     }
 }
 
+/* ── 加载配套 so（libnc.so）─────────────────────────────────────────
+ *
+ * 2026-12-08：让壳成为"运行的必要条件"而不是"可选的容器"。
+ *
+ * 背景：壳原来的问题是——删掉壳，业务照跑（只是 dex 变明文）。
+ * 那壳的 constructor 防御（sig_check 等）就永远不执行。
+ *
+ * 解法：壳在这里主动加载 libnc.so。nc 的 constructor 随即执行，
+ * 它的签名校验/环境检测全部生效。
+ *
+ * ⚠️ 为什么在 JNI_OnLoad 而不是 init_dpt()：
+ *   init_dpt() 是 __attribute__((constructor))，跑在 so 刚 dlopen 时，
+ *   那时 ART 未必完全就绪、且没有任何 Java 上下文。
+ *   JNI_OnLoad 时 ART 已起、env 可用 → 调 System.loadLibrary 安全。
+ *   顺序：init_array(解密 .bitcode) → JNI_OnLoad(本函数) → 业务代码。
+ *
+ * ⚠️ 失败不阻断（返回 void）：nc 可能因为本包没勾相关模块而不存在，
+ *   那不是错误。但若 nc 存在而加载失败，nc 自己的 constructor 不会跑，
+ *   攻击者就绕过了它 —— 所以失败要打日志（ELOG，release 也保留）。
+ */
+static bool load_peer_lib(JNIEnv *env, const char *soname)
+{
+    if (env == nullptr || soname == nullptr) return false;
+
+    jclass sysCls = env->FindClass("java/lang/System");
+    if (sysCls == nullptr) {
+        env->ExceptionClear();
+        ELOG("load_peer_lib: FindClass(System) failed");
+        return false;
+    }
+
+    jmethodID load = env->GetStaticMethodID(
+            sysCls, "loadLibrary", "(Ljava/lang/String;)V");
+    if (load == nullptr) {
+        env->ExceptionClear();
+        ELOG("load_peer_lib: GetStaticMethodID(loadLibrary) failed");
+        return false;
+    }
+
+    jstring name = env->NewStringUTF(soname);
+    if (name == nullptr) {
+        env->ExceptionClear();
+        return false;
+    }
+
+    env->CallStaticVoidMethod(sysCls, load, name);
+
+    /* System.loadLibrary 失败会抛 UnsatisfiedLinkError —— 必须清掉，
+     * 否则异常会冒到 JNI_OnLoad 的调用方（ART），可能影响壳自身初始化。 */
+    bool ok = true;
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();   /* 只在 logcat 打，不进控制流 */
+        env->ExceptionClear();
+        ok = false;
+    }
+
+    env->DeleteLocalRef(name);
+    env->DeleteLocalRef(sysCls);
+    return ok;
+}
+
 DPT_ENCRYPT JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *) {
 
     JNIEnv *env = nullptr;
@@ -1230,6 +1291,11 @@ DPT_ENCRYPT JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *) {
     if (registerNativeMethods(env) == JNI_FALSE) {
         DLOGF("register native methods fail!");
         return JNI_ERR;
+    }
+
+    /* ⚠️ 必须在 registerNativeMethods 之后：先让壳自身可用，再拉配套 so。 */
+    if (!load_peer_lib(env, "nc")) {
+        ELOG("peer lib(nc) not loaded — its constructor defence will NOT run");
     }
 
     DLOGI("called!");
