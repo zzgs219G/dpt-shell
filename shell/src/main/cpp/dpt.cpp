@@ -1294,8 +1294,24 @@ DPT_ENCRYPT JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *) {
     }
 
     /* ⚠️ 必须在 registerNativeMethods 之后：先让壳自身可用，再拉配套 so。 */
-    if (!load_peer_lib(env, "nc")) {
-        ELOG("peer lib(nc) not loaded — its constructor defence will NOT run");
+    /* ── 只在本包确实带 nc 时才尝试加载（2026-12-08）─────────────────
+     *
+     * 单独使用 dpt（不勾 nc 相关模块）时，APK 里根本没有 libnc.so。
+     * 无条件 loadLibrary("nc") 会抛 UnsatisfiedLinkError，虽然被我们
+     * 清掉了、不影响运行，但会产生两处噪音：
+     *   · logcat 里一条 dlopen failed 的异常栈（用户以为包坏了）
+     *   · ELOG "peer lib(nc) not loaded"（用户没勾模块却被提示防御失效）
+     *
+     * 判据复用现成标志：stub_seed != 0 表示"勾了 packer + 字符串联动"，
+     * 而那个组合必然产出 libnc.so。
+     * （get_stub_seed_export 的注释：返回 0 = 未启用联动）
+     */
+    if (g_shell_config.stub_seed != 0) {
+        if (!load_peer_lib(env, "nc")) {
+            ELOG("peer lib(nc) not loaded — its constructor defence will NOT run");
+        }
+    } else {
+        DLOGI("stub_seed=0 → 本包未启用 nc 联动，跳过 loadLibrary(nc)");
     }
 
     DLOGI("called!");
