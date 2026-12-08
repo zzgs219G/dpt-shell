@@ -45,7 +45,12 @@ jobs:
     - name: Assert static lib exists
       run: |
         miss=0
-        for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+        # ⚠️ 目录名是【壳简名】不是 ABI 原名（2026-12-09 实测）：
+        #   shell/build.gradle 的 archMap = {"arm64-v8a":"arm64", ...}
+        #   e.key=ABI原名  e.value=目录名，拷到 libs/<e.value>/
+        #   上一版按 ABI 原名遍历 → arm64-v8a 与 armeabi-v7a 全部误报缺失
+        #   （x86/x86_64 两者同名所以恰好命中，掩盖了问题）。
+        for abi in arm64 arm x86 x86_64; do
           f="executable/shell-files/libs/$abi/libxixin.a"
           if [ -f "$f" ]; then
             echo "[$abi] OK libxixin.a $(stat -c%s "$f") B"

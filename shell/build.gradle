@@ -171,8 +171,76 @@ def afterAssembleCopy(Project project, Map archMap, boolean debug) {
             dst.parentFile.mkdirs()
             java.nio.file.Files.copy(found.toPath(), dst.toPath(),
                     java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+
+            // ── 把第三方静态库的 .o 合并进来（2026-12-09）──────────────
+            //
+            // 为什么必须：消费方拿到 libxixin.a 后要自己链接成 so，
+            // 而【静态库不打包依赖】—— mbedtls / minizip 的符号不在里面，
+            // 消费方链接时必报 undefined（CI 实测：mbedtls_aes_init、
+            // mz_zip_entry_read_open 等）。
+            //
+            // 为什么不发单独的第三方 .a 让消费方自己链：
+            //   那些 .a 是用【本仓库的 NDK 版本】编的，消费方的 NDK
+            //   可能是别的版本 → 混链是未定义行为（nox AGENTS 记过同类坑）。
+            //   合并进同一个 .a = 一份自包含产物，不存在版本错配。
+            //
+            // ⚠️ 用 ar 而不是把 .a 当 .o 追加：静态库嵌套不被 ld 支持。
+            // ⚠️ 必须在【同一个 cxx hash 目录】下找，否则会混入别的
+            //    BuildType 的 .o（Debug/RelWithDebInfo 编译参数不同）。
+            def ar = null
+            def ndkHome = System.getenv("ANDROID_NDK_HOME")
+            if (ndkHome) {
+                def hostTag = System.getProperty("os.name").toLowerCase().contains("mac")
+                        ? "darwin-x86_64" : "linux-x86_64"
+                def cand = new File(ndkHome, "toolchains/llvm/prebuilt/${hostTag}/bin/llvm-ar")
+                if (cand.isFile()) ar = cand.absolutePath
+            }
+            if (ar == null) {
+                ar = "llvm-ar"
+            }
+            // 与 found 同级的第三方 .a
+            def hashDir = found.parentFile.parentFile   // .../<hash>/
+            def extraLibs = [
+                new File(hashDir, "external/mbedtls/library/libmbedcrypto.a"),
+                new File(hashDir, "external/minizip-ng/libminizip.a"),
+            ]
+            def merged = 0
+            extraLibs.each { extra ->
+                if (!extra.isFile()) {
+                    logger.warn("[shell] 未找到 ${extra.name}（跳过合并）")
+                    return
+                }
+                // 把 extra 里的每个 .o 抽出来加进 dst
+                def tmpDir = new File(dst.parentFile, "_merge_tmp")
+                tmpDir.deleteDir()
+                tmpDir.mkdirs()
+                def p1 = [ar, "x", extra.absolutePath].execute(null, tmpDir)
+                p1.waitFor()
+                if (p1.exitValue() != 0) {
+                    logger.warn("[shell] ar x 失败: ${extra.name}")
+                    tmpDir.deleteDir()
+                    return
+                }
+                def objs = tmpDir.listFiles().findAll { it.name.endsWith(".o") }
+                if (objs.isEmpty()) { tmpDir.deleteDir(); return }
+                def p2 = [ar, "q", dst.absolutePath] + objs.collect { it.absolutePath }
+                def pr2 = p2.execute()
+                pr2.waitFor()
+                if (pr2.exitValue() != 0) {
+                    logger.warn("[shell] ar q 失败: ${extra.name}")
+                } else {
+                    merged++
+                }
+                tmpDir.deleteDir()
+            }
+            // ar q 之后要 ranlib 建索引
+            def ranlib = ar.replace("llvm-ar", "llvm-ranlib")
+            try {
+                [ranlib, dst.absolutePath].execute().waitFor()
+            } catch (Exception ignored) { }
+
             copiedStatic++
-            println("[shell] static lib copied: ${e.value}/lib${soName}.a (${found.length()} B)")
+            println("[shell] static lib copied: ${e.value}/lib${soName}.a (${dst.length()} B, 合并 ${merged} 个第三方库)")
         } else {
             logger.warn("[shell] 未找到 ${e.key} 的 lib${soName}.a")
         }
