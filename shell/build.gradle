@@ -147,7 +147,11 @@ def afterAssembleCopy(Project project, Map archMap, boolean debug) {
     //   ② 改成 eachDirRecurse 递归 → 仍然落空，因为 .a 就在 ABI 目录【本身】，
     //      而 eachDirRecurse 只回调子目录、且我在回调里没检查"文件直接位于该目录"
     //   → 结论：按确定路径 + 通配 <BuildType>/<hash> 两级，最可靠。
-    def cxxRoot = new File(project.buildDir, "intermediates/cxx")
+    // ⚠️⚠️ 位置是 shell/.cxx（AGP 的 CMake 构建目录），
+    //    【不是】shell/build/intermediates/cxx（那是 AGP 的中间产物目录）。
+    //    CI 诊断步骤打印的路径证实：
+    //      shell/.cxx/Debug/<hash>/<ABI>/libxixin.a
+    def cxxRoot = new File(project.projectDir, ".cxx")
     def copiedStatic = 0
     for(e in archMap) {
         // glob: intermediates/cxx/<任意BuildType>/<任意hash>/<ABI>/libxixin.a
