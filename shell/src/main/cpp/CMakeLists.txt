@@ -274,6 +274,17 @@ target_include_directories(${SO_NAME}_static PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/common
 )
+
+# ⚠️⚠️ 必须让 SHARED 显式依赖 STATIC（2026-12-08 实测教训）：
+#   AGP 用 ninja 构建时，默认只构建【最终产物】所在的 target 图。
+#   单纯声明 add_library(... STATIC ...) 并不会让它被构建 ——
+#   实测 CI 日志里连一条 "Linking C static library libxixin.a" 都没有，
+#   shell-files/libs/<abi>/libxixin.a 从头到尾不存在。
+#   加 add_dependencies 后 .a 进入构建图，才会真正产出。
+#
+# ⚠️ 注意这只影响【构建顺序】，不影响链接：SHARED 并不链接 STATIC
+#   （我们不需要它链进来 —— 两份内容重复，体积白涨）。
+add_dependencies(${SO_NAME} ${SO_NAME}_static)
 # 静态库不链接依赖（静态库不解析符号），但需要同样的 include 路径，
 # 由消费方自己提供 -lz -llog -landroid -ldl -lm。
 
