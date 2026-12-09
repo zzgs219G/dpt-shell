@@ -119,6 +119,16 @@ usage: java -jar dpt.jar [option] -f <package_file>
 
 [How it works](doc/HowItWorks.zh-CN.md)
 
+## 开发文档
+
+| 文档 | 内容 |
+|---|---|
+| [`docs/待办.md`](docs/待办.md) | **已知缺口与待办**（含 `libnc.so` 可被整体替换这个 P0） |
+| [`docs/构建与发布.md`](docs/构建与发布.md) | 环境 / 本地构建 / 产物说明 / 发布流程 |
+| [`docs/踩坑与根因.md`](docs/踩坑与根因.md) | 历史事故的根因与教训 |
+| [`docs/项目流程.md`](docs/项目流程.md) | 从输入 APK 到产物 APK 的完整流程 |
+| [`docs/性能基准.md`](docs/性能基准.md) | 打包耗时与运行时开销 |
+
 ## 声明
 
 本项目未经大量测试，仅用于学习交流，不要线上使用，否则自行承担后果。

@@ -50,6 +50,30 @@ set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
 # 用 -DMBEDTLS_CONFIG_FILE 整体替换默认 config（而不是逐个 #undef），
 # 默认文件因此完全不参与编译。
 #
+# ══ 优化级别必须是【全局】的，且要在所有 add_subdirectory 之前 ══════
+#
+# ⚠️⚠️ 2026-12-09 实测（这是第三方库体积的唯一根因）：
+#   -Oz 原来设在 add_subdirectory(external/mbedtls) / minizip-ng / Dobby
+#   【之后】，而 CMAKE_C_FLAGS 是在 add_subdirectory 被调用时才被各子项目
+#   继承的 —— 所以 mbedtls / Dobby / bytehook / minizip 这三个子项目
+#   全程吃不到 -Oz，用的是 NDK 工具链的默认 -O0/-O2。
+#
+#   实测 arm64 壳（strip 后）逐库累加：
+#     壳自己 24 个 .o          171,464 B
+#     + mbedtls                183,616 B   (+12 KB)
+#     + minizip                207,312 B   (+24 KB)
+#     + bytehook               242,408 B   (+35 KB)
+#     + Dobby                  266,048 B   (+24 KB)
+#   第三方合计约 95 KB，占壳本体的 36%。
+#
+# 所以把 -Oz / -fvisibility=hidden 提到最前面。
+# ⚠️ Debug 不设（保留展开表，便于崩溃回溯定位）。
+if(NOT "${CMAKE_BUILD_TYPE}" STREQUAL "Debug")
+    set(OPTIMIZATION_LEVEL "-Oz")
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fvisibility=hidden ${OPTIMIZATION_LEVEL}")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fvisibility=hidden ${OPTIMIZATION_LEVEL}")
+endif()
+
 # ⚠️ 必须在 add_subdirectory(external/mbedtls) **之前**设置 ——
 #    它是在 mbedtls 的 CMakeLists 里被读取的（MBEDTLS_CONFIG_FILE CACHE 变量）。
 # ⚠️ 改密钥链（dpt_keyladder.c / dpt_build_config.c）时必须同步检查
@@ -153,9 +177,7 @@ if("${CMAKE_BUILD_TYPE}" STREQUAL "Debug")
     add_definitions(-DDEBUG)
     message(WARNING "!!!WARNNING:opened log!!!")
 else()
-    set(OPTIMIZATION_LEVEL "-Oz")
-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fvisibility=hidden ${OPTIMIZATION_LEVEL}")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fvisibility=hidden ${OPTIMIZATION_LEVEL}")
+    # ⚠️ 优化级别已在文件前段设好（见上方的 -Oz 段），这里不再重复设。
     # ── --gc-sections（2026-10 补）──────────────────────────────────
     # NDK 的 CMake 工具链默认已带 -ffunction-sections/-fdata-sections
     # （$NDK/build/cmake/flags.cmake:30、android-legacy.toolchain.cmake:466），
