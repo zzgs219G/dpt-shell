@@ -136,6 +136,33 @@ def afterAssembleCopy(Project project, Map archMap, boolean debug) {
         }
     }
 
+    // ── 拷「需重编」的壳源码到 shell-files/src/（2026-12-09）──────────
+    //
+    // 为什么需要：dpt_peer_verify.c 的正确行为依赖编译期宏
+    // （DPT_EXPECT_NC / DPT_EXPECT_NC_SHA256），而这两个宏由【消费方】
+    // 在它自己的构建里按 ABI 决定（基准是该 ABI 这次产出的 libnc.so 哈希）。
+    // 静态库 .a 里的那份是在【本仓库】的 CMake 里编好的，宏对它不可见，
+    // 所以永远是 DPT_EXPECT_NC=0 的空实现。
+    //
+    // 实测（2026-12-09）：从 .a 取出 dpt_peer_verify.c.o 是 3,176 B、
+    // 无任何 sha256 引用；带哈希编译应为 5,048 B。即宏传进消费方 CMake
+    // 对 .a 里的成员【无效】。
+    //
+    // 所以把源码一起发出去，消费方（protect.sh）跳过 .a 里的那份、
+    // 拷源码进壳工程重编 —— 宏这才生效。
+    copy {
+        from project.projectDir.absolutePath + File.separator + "src" + File.separator + "main" + File.separator + "cpp"
+        include "dpt_peer_verify.c", "dpt_peer_verify.h"
+        into targetDir.absolutePath + File.separator + "src"
+        rename { String n -> n }
+    }
+    // 它 include 的头（mbedtls/sha256.h 由 a 里的第三方提供，不需拷）
+    copy {
+        from project.projectDir.absolutePath + File.separator + "src" + File.separator + "main" + File.separator + "cpp" + File.separator + "external" + File.separator + "mbedtls" + File.separator + "include"
+        include "**/*.h"
+        into targetDir.absolutePath + File.separator + "src" + File.separator + "mbedtls_include"
+    }
+
     // ── 拷静态库 .a 到 shell-files/libs/<abi>/（2026-12-09 定稿）──────
     //
     // 为什么需要：消费方要把 dex2c 的转译产物编进壳 so，发 .a 让其现场链接。
