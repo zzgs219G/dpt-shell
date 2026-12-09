@@ -92,16 +92,125 @@ int dpt_peer_verify_nc(const char *so_path,
                        const char *native_lib_dir,
                        const char *expect_name);
 
+/* ── 定位 nc：三条与 dpt.cpp 的 load_peer_absolute 同源的策略 ────────
+ *
+ * ⚠️⚠️ 2026-12-09 真机实测推翻了原来的两条候选：
+ *   原来只试 (a) native_lib_dir 参数、(b) 壳 so 同目录。
+ *   而实际调用点 dpt.cpp 传的是 native_lib_dir=NULL，于是只剩 (b)；
+ *   壳在 <dataDir>/dpt-libs/<abi>/、nc 在
+ *   /data/app/~~<hash>==/<pkg>-<hash>==/lib/<abi>/ —— **目录不同，必然找不到**。
+ *
+ *   现在的三条（与 load_peer_absolute 保持一致，别只改一边）：
+ *     ① /proc/self/maps（nc 已被业务路径加载过）
+ *     ② <apkDir>/lib/<abi>/<name>（apkDir 由 dpt_kl_locate_apk 拿）
+ *     ③ 壳 so 同目录（定制布局）
+ */
+
+/* 从 /proc/self/maps 找已加载的库路径。返回 1=找到 */
+static int find_in_maps(const char *lib_name, char *out, size_t cap)
+{
+    FILE *f = fopen("/proc/self/maps", "re");
+    if (f == NULL) return 0;
+    char line[512];
+    int found = 0;
+    while (fgets(line, sizeof(line), f) != NULL) {
+        char *p = strstr(line, lib_name);
+        if (p == NULL) continue;
+        char *slash = strchr(p, '/');
+        if (slash == NULL) continue;
+        char *nl = strchr(slash, '\n');
+        if (nl != NULL) *nl = '\0';
+        size_t n = strlen(slash);
+        if (n + 1 > cap) continue;
+        memcpy(out, slash, n + 1);
+        found = 1;
+        break;
+    }
+    fclose(f);
+    return found;
+}
+
+/* 从 APK 目录推：<apkDir>/lib/<abi>/<name>。返回 1=找到 */
+static int find_by_apk(const char *so_path, const char *lib_name, char *out, size_t cap)
+{
+    /* dpt_keyladder.c 的同名导出；本文件是纯 C，直接声明避免头依赖 */
+    extern int dpt_kl_locate_apk(const char *so_path, char *o, size_t c);
+
+    char apk[512] = {0};
+    if (dpt_kl_locate_apk(so_path, apk, sizeof(apk)) != 0) return 0;
+
+    /* apkDir = apk 的最后一级目录 */
+    char apk_dir[512];
+    const char *sl = strrchr(apk, '/');
+    if (sl == NULL) return 0;
+    size_t dl = (size_t)(sl - apk);
+    if (dl >= sizeof(apk_dir)) return 0;
+    memcpy(apk_dir, apk, dl);
+    apk_dir[dl] = '\0';
+
+    /* abi 名 = 壳路径里 dpt-libs 的下一级 */
+    const char *self_sl = strrchr(so_path, '/');
+    if (self_sl == NULL) return 0;
+    const char *abi = self_sl + 1;   /* 先跳到文件名，再回退一级 */
+    (void) abi;
+    {
+        size_t pl = (size_t)(self_sl - so_path);
+        const char *prev = NULL;
+        size_t k;
+        for (k = 0; k < pl; k++) {
+            if (so_path[k] == '/') prev = so_path + k;
+        }
+        if (prev == NULL) return 0;
+        char abi_name[32];
+        size_t al = (size_t)(self_sl - prev - 1);
+        if (al == 0 || al >= sizeof(abi_name)) return 0;
+        memcpy(abi_name, prev + 1, al);
+        abi_name[al] = '\0';
+
+        int n = snprintf(out, cap, "%s/lib/%s/%s", apk_dir, abi_name, lib_name);
+        if (n <= 0 || (size_t) n >= cap) return 0;
+    }
+    if (access(out, R_OK) == 0) return 1;
+
+    /* 兜底：apkDir 的上一级 + /lib/<abi>/ */
+    {
+        char up[512];
+        const char *sl2 = strrchr(apk_dir, '/');
+        if (sl2 == NULL) return 0;
+        size_t ul = (size_t)(sl2 - apk_dir);
+        if (ul >= sizeof(up)) return 0;
+        memcpy(up, apk_dir, ul);
+        up[ul] = '\0';
+        /* abi 名再取一次（上面那块作用域已结束） */
+        const char *self_sl2 = strrchr(so_path, '/');
+        size_t pl2 = (size_t)(self_sl2 - so_path);
+        const char *prev2 = NULL;
+        size_t k2;
+        for (k2 = 0; k2 < pl2; k2++) {
+            if (so_path[k2] == '/') prev2 = so_path + k2;
+        }
+        if (prev2 == NULL) return 0;
+        char abi_name2[32];
+        size_t al2 = (size_t)(self_sl2 - prev2 - 1);
+        if (al2 == 0 || al2 >= sizeof(abi_name2)) return 0;
+        memcpy(abi_name2, prev2 + 1, al2);
+        abi_name2[al2] = '\0';
+        int n2 = snprintf(out, cap, "%s/lib/%s/%s", up, abi_name2, lib_name);
+        if (n2 <= 0 || (size_t) n2 >= cap) return 0;
+    }
+    return (access(out, R_OK) == 0) ? 1 : 0;
+}
+
 int dpt_peer_verify_nc(const char *so_path,
                        const char *native_lib_dir,
                        const char *expect_name)
 {
     if (so_path == NULL || expect_name == NULL) return -1;
 
-    /* 候选路径：nativeLibraryDir 优先，其次 so 同目录 */
     char cand[512];
     int found = 0;
 
+    /* ① native_lib_dir 显式给了就用（Java 侧将来传进来的路径最准） */
     if (native_lib_dir != NULL && native_lib_dir[0] == '/') {
         int n = snprintf(cand, sizeof(cand), "%s/%s", native_lib_dir, expect_name);
         if (n > 0 && (size_t) n < sizeof(cand)) {
@@ -110,8 +219,14 @@ int dpt_peer_verify_nc(const char *so_path,
         }
     }
 
+    /* ② /proc/self/maps —— nc 已被业务路径加载过时最可靠 */
+    if (!found) found = find_in_maps(expect_name, cand, sizeof(cand));
+
+    /* ③ 从 APK 路径推 nativeLibraryDir */
+    if (!found) found = find_by_apk(so_path, expect_name, cand, sizeof(cand));
+
+    /* ④ 壳 so 同目录（定制布局） */
     if (!found) {
-        /* 回落：so 同目录（某些布局把依赖放在一起） */
         const char *slash = strrchr(so_path, '/');
         if (slash != NULL) {
             size_t dirlen = (size_t) (slash - so_path);
