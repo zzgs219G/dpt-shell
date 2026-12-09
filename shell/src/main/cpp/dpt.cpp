@@ -1245,10 +1245,165 @@ extern "C" int dpt_peer_verify_nc(const char *so_path,
                                   const char *native_lib_dir,
                                   const char *expect_name);
 
+/* ── 定位配套 so 的【绝对路径】（2026-12-09）─────────────────────────
+ *
+ * 为什么必须走绝对路径：实测 JNI_OnLoad 里调 System.loadLibrary("nc")
+ * 必然失败 ——
+ *
+ *   nativeloader: Load libnc.so using APEX ns com_android_art
+ *                 for caller /apex/com.android.art/javalib/core-oj.jar
+ *                 → dlopen failed: library "libnc.so" not found
+ *
+ * 根因：System.loadLibrary 按【调用栈上的 classloader】决定 namespace。
+ * 壳的 JNI_OnLoad 由 ART 直接回调，栈上只有 core-oj.jar，于是走 ART 自己
+ * 的 APEX namespace —— 那里没有 App 的 libnc.so。
+ *
+ * 所以改成按候选路径逐个 open 探测，找到就 dlopen(绝对路径)。
+ * 布局差异是本函数存在的理由（别想当然）：
+ *   壳   ：<dataDir>/dpt-libs/<abi>/libxixin.so      （dpt 自己解压的位置）
+ *   业务 ：<dataDir>/../lib/<abi>/libnc.so           （系统从 APK 解压的位置）
+ * 两者目录不同 —— 这也是 dpt_peer_verify.c 的"so 同目录回落"找不到的原因。
+ *
+ * 返回 true 表示找到并成功 dlopen。 */
+static bool try_dlopen_once(const std::string &path, const char **err)
+{
+    void *h = dlopen(path.c_str(), RTLD_NOW);
+    if (h == nullptr) {
+        const char *e = dlerror();
+        if (err != nullptr) *err = e ? e : "unknown";
+        return false;
+    }
+    /* 故意不 dlclose：这是常驻依赖，提前卸载会让 nc 的 constructor 白跑，
+     * 且其 JNI 注册表里的函数指针会失效。 */
+    return true;
+}
+
+/* ── 候选路径的来源（实测驱动的两条，别再加"我觉得应该在这"的猜测）──
+ *
+ * 真机实测的布局差异（这是本函数存在的全部理由）：
+ *   壳   : /data/user/0/<pkg>/dpt-libs/<abi>/libxixin.so     ← dpt 自己解压的
+ *   业务 : /data/app/~~<hash>==/<pkg>-<hash>==/lib/<abi>/libnc.so  ← 系统从 APK 解压
+ *
+ * ⚠️⚠️ 两条路径【没有共同的推导关系】—— 一个是 data 分区、一个是 /data/app
+ *    的哈希挂载点。所以不能像最初设想的那样"从壳路径往上退两级拼 lib/"。
+ *    实测（真机 nativeloader 日志）确认了这一点。
+ *
+ * 因此用两条独立策略：
+ *   ① /proc/self/maps 里找（nc 已经被业务路径加载过时最可靠）
+ *   ② 从 APK 路径推：<apkDir>/../lib/<abi>/libnc.so
+ *      APK 在 /data/app/~~X==/<pkg>-Y==/base.apk，
+ *      其同级 ../lib/<abi>/ 就是 nativeLibraryDir。 */
+static bool find_peer_in_maps(const char *libName, std::string *out)
+{
+    FILE *f = fopen("/proc/self/maps", "re");
+    if (f == nullptr) return false;
+    char line[512];
+    bool found = false;
+    while (fgets(line, sizeof(line), f) != nullptr) {
+        char *p = strstr(line, libName);
+        if (p == nullptr) continue;
+        /* 行格式: addr perms offset dev inode path
+         * 取最后一个空格之后的绝对路径 */
+        char *slash = strchr(p, '/');
+        if (slash == nullptr) continue;
+        char *nl = strchr(slash, '\n');
+        if (nl != nullptr) *nl = '\0';
+        out->assign(slash);
+        found = true;
+        break;
+    }
+    fclose(f);
+    return found;
+}
+
+/* 从 APK 目录推 nativeLibraryDir：<...>/base.apk → <...>/../lib/<abi>/ */
+static bool find_peer_by_apk(const char *soPath, const char *libName, std::string *out)
+{
+    if (soPath == nullptr || soPath[0] == '\0') return false;
+    char apk[512] = {0};
+    if (dpt_kl_locate_apk(soPath, apk, sizeof(apk)) != 0) return false;
+
+    std::string a(apk);
+    size_t slash = a.rfind('/');                 /* <apkDir>/base.apk */
+    if (slash == std::string::npos) return false;
+    std::string apkDir = a.substr(0, slash);     /* /data/app/~~X==/<pkg>-Y== */
+
+    /* abi 名从壳路径取（dpt-libs/<abi>/libxixin.so） */
+    std::string self(soPath);
+    size_t s1 = self.rfind('/');
+    if (s1 == std::string::npos) return false;
+    std::string abiDir = self.substr(0, s1);
+    std::string abiName = abiDir.substr(abiDir.rfind('/') + 1);
+
+    /* apkDir 的上一级是 /data/app/~~X==，再拼 <pkg>-Y==/lib/<abi> 不行
+     * —— 我们要的是 apkDir 自己的同级 lib/。 */
+    std::string cand = apkDir + "/lib/" + abiName + "/" + libName;
+    if (access(cand.c_str(), R_OK) == 0) { out->assign(cand); return true; }
+    /* 兜底：某些布局把 libs 放在 apkDir 之外的祖辈目录 */
+    std::string up = apkDir;
+    size_t s2 = up.rfind('/');
+    if (s2 != std::string::npos) up = up.substr(0, s2);
+    cand = up + "/lib/" + abiName + "/" + libName;
+    if (access(cand.c_str(), R_OK) == 0) { out->assign(cand); return true; }
+    return false;
+}
+
+static bool load_peer_absolute(const char *soname)
+{
+    std::string libName = std::string("lib") + soname + ".so";
+    std::string path;
+    const char *lastErr = "not found";
+
+    /* ① /proc/self/maps：nc 已被业务路径加载过 */
+    if (find_peer_in_maps(libName.c_str(), &path)) {
+        if (try_dlopen_once(path, &lastErr)) {
+            DLOGI("load_peer: dlopen(maps:%s) ok", path.c_str());
+            return true;
+        }
+        ELOG("load_peer: dlopen(maps:%s) failed: %s", path.c_str(), lastErr);
+    }
+
+    /* ② 从 APK 路径推 nativeLibraryDir */
+    Dl_info info;
+    std::string self;
+    if (dladdr((const void *) load_peer_absolute, &info) && info.dli_fname != nullptr) {
+        self.assign(info.dli_fname);
+    }
+    if (!self.empty()) {
+        if (find_peer_by_apk(self.c_str(), libName.c_str(), &path)) {
+            if (try_dlopen_once(path, &lastErr)) {
+                DLOGI("load_peer: dlopen(apk-relative:%s) ok", path.c_str());
+                return true;
+            }
+            ELOG("load_peer: dlopen(%s) failed: %s", path.c_str(), lastErr);
+        }
+        /* ③ 壳同目录（定制布局 / 打包时把 nc 放一起的情形） */
+        size_t s1 = self.rfind('/');
+        if (s1 != std::string::npos) {
+            std::string cand = self.substr(0, s1) + "/" + libName;
+            if (access(cand.c_str(), R_OK) == 0) {
+                if (try_dlopen_once(cand, &lastErr)) {
+                    DLOGI("load_peer: dlopen(self-dir:%s) ok", cand.c_str());
+                    return true;
+                }
+                ELOG("load_peer: dlopen(%s) failed: %s", cand.c_str(), lastErr);
+            }
+        }
+    }
+    ELOG("load_peer: no candidate worked for %s", libName.c_str());
+    return false;
+}
+
 static bool load_peer_lib(JNIEnv *env, const char *soname)
 {
     if (env == nullptr || soname == nullptr) return false;
 
+    /* ① 先试绝对路径 —— 这是能工作的路径（原因见 load_peer_absolute 上方） */
+    if (load_peer_absolute(soname)) return true;
+
+    /* ② 兜底：旧的 System.loadLibrary。实测在 JNI_OnLoad 里走 APEX ns
+     *    必然失败，但保留它以免在别的加载时机（如后续改到 attachBaseContext
+     *    之后调用）反而丢了一条可用路径。 */
     jclass sysCls = env->FindClass("java/lang/System");
     if (sysCls == nullptr) {
         env->ExceptionClear();
